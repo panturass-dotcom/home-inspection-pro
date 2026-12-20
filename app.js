@@ -5,6 +5,7 @@
 
 const DB_NAME = "HomeInspectionProDB";
 const STORE_NAME = "appState";
+const DEFAULT_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzbIXEInatKXXAv-G48-zQIzmB_FGrtOFfVlZL7HelgOGg1t_R3zU_0PutP9Qlb2sapMQ/exec";
 let state = null;
 let currentView = "dashboard";
 let activeHouseId = null;
@@ -12,6 +13,23 @@ let activeInspectionId = null;
 let activeCategoryFilter = "ทั้งหมด";
 let activeDefectHouseFilter = "ALL";
 let houseSearchQuery = "";
+let syncTimer = null;
+let isSyncing = false;
+
+function getWebhookUrl() {
+  return (state?.settings?.webhookUrl || "").trim() || DEFAULT_WEBHOOK_URL;
+}
+
+function isRenderableImg(url) {
+  return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("data:image/"));
+}
+
+function setSyncBtnState(text, disabled = false) {
+  const btn = document.getElementById("btn-sync-now");
+  if (!btn) return;
+  btn.textContent = text;
+  btn.disabled = disabled;
+}
 
 /* ---------- Storage (IndexedDB with localStorage fallback) ---------- */
 function openDB() {
@@ -44,7 +62,7 @@ async function loadState() {
   return structuredClone(SEED_DATA);
 }
 
-async function saveState() {
+async function saveState(shouldPush = true) {
   try {
     const db = await openDB();
     await new Promise((resolve, reject) => {
@@ -57,6 +75,92 @@ async function saveState() {
     try { localStorage.setItem(DB_NAME, JSON.stringify(state)); } catch (_) {}
   }
   updateDefectBadge();
+  if (shouldPush && getWebhookUrl()) {
+    schedulePushToCloud();
+  }
+}
+
+function schedulePushToCloud() {
+  clearTimeout(syncTimer);
+  setSyncBtnState("⏳ รอซิงค์...");
+  syncTimer = setTimeout(() => pushToGoogleSheet(true), 1200);
+}
+
+async function pullFromGoogleSheet(silent = false) {
+  const url = getWebhookUrl();
+  if (!url || isSyncing) return;
+  isSyncing = true;
+  setSyncBtnState("🔄 กำลังดึงข้อมูล...", true);
+  try {
+    const resp = await fetch(url, { method: "GET", cache: "no-store" });
+    const json = await resp.json();
+    if (json && json.ok && json.state) {
+      state.houses = json.state.houses || [];
+      state.inspections = json.state.inspections || [];
+      state.results = json.state.results || [];
+      await saveState(false);
+      render();
+      const t = new Date();
+      setSyncBtnState(`☁️ ซิงค์แล้ว ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`);
+      if (!silent) showToast("อัปเดตข้อมูลล่าสุดจาก Google Sheet แล้ว");
+    } else {
+      throw new Error(json?.error || "Invalid response");
+    }
+  } catch (e) {
+    console.warn("Pull sync failed:", e);
+    setSyncBtnState("📴 ออฟไลน์");
+    if (!silent) showToast("ไม่สามารถดึงข้อมูลจากคลาวด์ได้ (โหมดออฟไลน์)");
+  } finally {
+    isSyncing = false;
+    const btn = document.getElementById("btn-sync-now");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function pushToGoogleSheet(silent = false) {
+  const url = getWebhookUrl();
+  if (!url) return;
+  if (isSyncing) {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => pushToGoogleSheet(silent), 1500);
+    return;
+  }
+  isSyncing = true;
+  setSyncBtnState("☁️ กำลังบันทึก...", true);
+  try {
+    const payload = {
+      houses: state.houses,
+      inspections: state.inspections,
+      results: state.results
+    };
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload)
+    });
+    const json = await resp.json();
+    if (json && json.ok) {
+      if (json.state) {
+        state.houses = json.state.houses || state.houses;
+        state.inspections = json.state.inspections || state.inspections;
+        state.results = json.state.results || state.results;
+        await saveState(false);
+      }
+      const t = new Date();
+      setSyncBtnState(`☁️ ซิงค์แล้ว ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`);
+      if (!silent) showToast("ซิงค์ข้อมูลขึ้น Google Sheet เรียบร้อยแล้ว!");
+    } else {
+      throw new Error(json?.error || "Push failed");
+    }
+  } catch (e) {
+    console.warn("Push sync failed:", e);
+    setSyncBtnState("⚠️ ซิงค์ไม่สำเร็จ");
+    if (!silent) showToast("บันทึกในเครื่องแล้ว (รอซิงค์เมื่อมีเน็ต)");
+  } finally {
+    isSyncing = false;
+    const btn = document.getElementById("btn-sync-now");
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* ---------- Utilities ---------- */
@@ -319,7 +423,7 @@ function renderHouses() {
         return `
           <div class="house-card" onclick="navigate('house-detail',{houseId:'${h.id}'})">
             <div class="house-cover">
-              ${h.photo ? `<img src="${h.photo}" alt="รูปหน้าบ้าน" />` : `🏡`}
+              ${isRenderableImg(h.photo) ? `<img src="${h.photo}" alt="รูปหน้าบ้าน" />` : `🏡`}
             </div>
             <div class="house-body">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
@@ -359,7 +463,7 @@ function renderHouseDetail(house) {
     <div class="card" style="margin-bottom:18px;">
       <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;">
         <div style="width:140px;height:105px;border-radius:12px;overflow:hidden;background:var(--navy);display:flex;align-items:center;justify-content:center;color:#fff;font-size:36px;flex-shrink:0;">
-          ${house.photo ? `<img src="${house.photo}" style="width:100%;height:100%;object-fit:cover;cursor:pointer" onclick="openLightbox('${house.photo}','รูปหน้าบ้าน ${esc(house.ownerName)}')" />` : "🏡"}
+          ${isRenderableImg(house.photo) ? `<img src="${house.photo}" style="width:100%;height:100%;object-fit:cover;cursor:pointer" onclick="openLightbox('${house.photo}','รูปหน้าบ้าน ${esc(house.ownerName)}')" />` : "🏡"}
         </div>
         <div style="flex:1;min-width:240px;">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
@@ -425,7 +529,7 @@ function renderInspectionSheet(house, ins) {
         const failCount = getFailVisitCount(r);
         const master = CHECKLIST_MASTER.find((m) => m.code === r.itemCode);
         const statusCls = r.status === "ผ่าน" ? "status-pass" : r.status === "ไม่ผ่าน" ? "status-fail" : "";
-        const photosHtml = (r.photos || []).map((p, idx) => `
+        const photosHtml = (r.photos || []).filter((p) => isRenderableImg(p.dataUrl)).map((p, idx) => `
           <div class="photo-thumb">
             <img src="${p.dataUrl}" alt="photo" onclick="openLightbox('${p.dataUrl}','${esc(p.type)} — ${esc(p.caption || r.checkItem)}')" />
             <button class="photo-del-btn no-print" title="ลบรูป" onclick="deletePhoto('${r.id}',${idx})">✕</button>
@@ -1069,9 +1173,10 @@ function openSyncModal() {
       <h4 style="font-size:14.5px;margin-bottom:6px;">2. ซิงค์ตรงเข้า Google Sheet (ผ่าน Apps Script Webhook)</h4>
       <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;">นำโค้ดจากไฟล์ <code>apps-script/Code.gs</code> ไปวางใน Google Sheet ของคุณแล้ว Deploy เป็น Web App จากนั้นนำ URL มาวางด้านล่าง</p>
       <div class="form-group">
-        <input type="url" id="webhook-url-input" placeholder="https://script.google.com/macros/s/.../exec" value="${esc(state.settings?.webhookUrl || "")}" />
+        <input type="url" id="webhook-url-input" placeholder="https://script.google.com/macros/s/.../exec" value="${esc(getWebhookUrl())}" />
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-primary btn-sm" onclick="saveWebhookAndPull()">📥 ดึงข้อมูลล่าสุดจาก Google Sheet</button>
         <button class="btn btn-success btn-sm" onclick="syncToGoogleSheet()">☁️ ส่งข้อมูลขึ้น Google Sheet</button>
       </div>
     </div>
@@ -1124,25 +1229,23 @@ function importJSON(input) {
   reader.readAsText(file);
 }
 
+async function saveWebhookAndPull() {
+  const url = document.getElementById("webhook-url-input").value.trim();
+  state.settings = state.settings || {};
+  state.settings.webhookUrl = url;
+  await saveState(false);
+  closeModal();
+  await pullFromGoogleSheet(false);
+}
+
 async function syncToGoogleSheet() {
   const url = document.getElementById("webhook-url-input").value.trim();
   state.settings = state.settings || {};
   state.settings.webhookUrl = url;
-  await saveState();
+  await saveState(false);
   if (!url) return alert("กรุณากรอก Google Apps Script Web App URL ก่อนครับ");
-
-  showToast("กำลังส่งข้อมูลขึ้น Google Sheet...");
-  try {
-    const payload = {
-      houses: state.houses,
-      inspections: state.inspections,
-      results: state.results.map((r) => ({ ...r, failVisitCount: getFailVisitCount(r), photoCount: (r.photos || []).length }))
-    };
-    await fetch(url, { method: "POST", mode: "no-cors", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    showToast("ส่งข้อมูลขึ้น Google Sheet เรียบร้อยแล้ว!");
-  } catch (e) {
-    alert("ไม่สามารถเชื่อมต่อ Webhook ได้: " + e.message);
-  }
+  closeModal();
+  await pushToGoogleSheet(false);
 }
 
 async function resetDemoData() {
@@ -1170,6 +1273,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     btn.addEventListener("click", () => navigate(btn.dataset.view));
   });
   document.getElementById("btn-quick-add-house").addEventListener("click", () => openHouseModal());
+  document.getElementById("btn-sync-now").addEventListener("click", () => pullFromGoogleSheet(false));
   document.getElementById("btn-open-sync").addEventListener("click", openSyncModal);
   document.getElementById("btn-open-sync-mobile").addEventListener("click", openSyncModal);
   document.getElementById("btn-back-top").addEventListener("click", () => {
@@ -1186,4 +1290,11 @@ window.addEventListener("DOMContentLoaded", async () => {
   }
 
   render();
+  // Auto-pull latest data from Google Sheet on load & when tab becomes active
+  pullFromGoogleSheet(true);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !isSyncing && !syncTimer) {
+      pullFromGoogleSheet(true);
+    }
+  });
 });
